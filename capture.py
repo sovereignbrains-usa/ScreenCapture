@@ -23,7 +23,7 @@ import soundcard as sc
 from PIL import Image, ImageDraw, ImageGrab, ImageTk
 
 APP_NAME = "ScreenCapture"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 GITHUB_REPO = "sovereignbrains/ScreenCapture"
 FRAMERATE = "50"
 ENCODE_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
@@ -68,8 +68,53 @@ kernel32.CreateMutexW.restype = ctypes.c_void_p
 kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
 user32.SetClipboardData.restype = ctypes.c_void_p
 user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
-user32.RegisterHotKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
-user32.UnregisterHotKey.argtypes = [ctypes.c_void_p, ctypes.c_int]
+user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+user32.RegisterHotKey.restype = wintypes.BOOL
+user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.UnregisterHotKey.restype = wintypes.BOOL
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.GetMessageW.restype = ctypes.c_int
+user32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+user32.PeekMessageW.restype = wintypes.BOOL
+user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostThreadMessageW.restype = wintypes.BOOL
+user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.SetWindowPos.argtypes = [
+    wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT,
+]
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_ulonglong, wintypes.UINT, ctypes.c_void_p]
+user32.SetTimer.restype = ctypes.c_ulonglong
+user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_ulonglong]
+user32.KillTimer.restype = wintypes.BOOL
+user32.FlashWindowEx.argtypes = [ctypes.POINTER(FLASHWINFO)]
+user32.FlashWindowEx.restype = wintypes.BOOL
+user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.GetParent.argtypes = [wintypes.HWND]
+user32.GetParent.restype = wintypes.HWND
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+ASFW_ANY = 0xFFFFFFFF
+HWND_TOPMOST = wintypes.HWND(-1)
+HOTKEY_TIMER_ID = 1
+HOTKEY_TIMER_MS = 3000
+HOTKEY_FORCE_EVERY = 60.0
+WM_TIMER = 0x0113
+GWL_EXSTYLE = -20
+GWLP_HWNDPARENT = -8
+WS_EX_APPWINDOW = 0x00040000
+WS_EX_TOOLWINDOW = 0x00000080
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
 
 
 def app_dir():
@@ -249,8 +294,39 @@ def fmt_hotkey(hotkey):
     return "+".join(parts)
 
 
+import queue
+
+
+def ensure_printscreen_free():
+    """Windows 11 отдаёт голый PrtScn Ножницам, пока этот ключ не 0.
+    Ключ иногда возвращается сам, поэтому проверяем его и с таймера хоткея."""
+    try:
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER,
+            r"Control Panel\Keyboard",
+            0,
+            winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE,
+        ) as key:
+            current = None
+            try:
+                current, _ = winreg.QueryValueEx(key, "PrintScreenKeyForSnippingEnabled")
+            except FileNotFoundError:
+                pass
+            if current != 0:
+                winreg.SetValueEx(key, "PrintScreenKeyForSnippingEnabled", 0, winreg.REG_DWORD, 0)
+                log(f"PrintScreen returned to us (snipping key was {current})")
+    except Exception as e:
+        log(f"snipping key fix failed: {e}")
+
+
 class HotkeyManager:
-    """Системные хоткеи через RegisterHotKey: Windows сам разбирает модификаторы и перехватывает PrtScn."""
+    """Системные хоткеи через RegisterHotKey.
+
+    Регистрация живёт на одном потоке с циклом сообщений. Windows молча снимает её
+    после сна, разблокировки или перезапуска explorer — пока процесс не зарегистрирует
+    сочетание снова, нажатия не приходят. Таймер этого потока проверяет регистрацию и
+    поднимает её обратно. Исключение в обработчике и GetMessage -1 цикл не убивают.
+    """
 
     def __init__(self):
         self.thread_id = 0
@@ -258,77 +334,242 @@ class HotkeyManager:
         self.bindings = []
         self.actions = {}
         self.paused = False
+        self._shutdown = False
+        self._inbox = queue.Queue()
+        self._worker = None
+        self._supervisor = None
+        self._timer_id = 0
+        self._last_force = time.time()
+        self._signature = None
+        self._lost_logged = False
+        self._restore_logged = False
+        self._starts = 0
 
     def start(self, bindings):
-        self.bindings = bindings
-        threading.Thread(target=self._loop, daemon=True).start()
+        self.bindings = list(bindings)
+        self._shutdown = False
+        self.ready.clear()
+        self._supervisor = threading.Thread(target=self._supervise, name="hotkey-supervisor", daemon=True)
+        self._supervisor.start()
         self.ready.wait(timeout=5)
 
     def configure(self, bindings):
-        self.bindings = bindings
-        self._post(WM_APP_RELOAD)
+        self._enqueue("bind", list(bindings), wait=False)
 
     def pause(self):
-        self.paused = True
-        self._post(WM_APP_RELOAD)
-        time.sleep(0.15)
+        # Ждём, пока поток хоткея реально снимет регистрацию: иначе диалог перебинда
+        # открывается, пока PrtScn ещё наш, и после закрытия сочетание остаётся снятым.
+        if not self._enqueue("pause", None, wait=True):
+            log("hotkey pause timed out")
 
     def resume(self):
-        self.paused = False
-        self._post(WM_APP_RELOAD)
+        self._enqueue("resume", None, wait=False)
 
     def stop(self):
+        self._shutdown = True
         self._post(WM_APP_STOP)
+        worker = self._worker
+        if worker is not None and worker is not threading.current_thread() and worker.is_alive():
+            worker.join(timeout=2)
+
+    def _enqueue(self, kind, payload, wait):
+        ack = threading.Event() if wait else None
+        self._inbox.put((kind, payload, ack))
+        self._post(WM_APP_RELOAD)
+        if ack is None:
+            return True
+        return ack.wait(2.5)
 
     def _post(self, message):
-        if self.thread_id:
-            user32.PostThreadMessageW(self.thread_id, message, 0, 0)
+        tid = self.thread_id
+        if not tid:
+            return False
+        if user32.PostThreadMessageW(tid, message, 0, 0):
+            return True
+        log(f"PostThreadMessage {message:#x} failed: {ctypes.get_last_error()}")
+        return False
 
-    def _unregister_all(self):
-        for hotkey_id in list(self.actions):
-            user32.UnregisterHotKey(None, hotkey_id)
-        self.actions = {}
-
-    def _register_all(self):
-        self._unregister_all()
-        if self.paused:
-            return
-        for hotkey_id, (text, action) in enumerate(self.bindings, start=1):
-            combo = parse_hotkey(text)
-            if combo is None:
-                log(f"hotkey '{text}' not recognized")
-                notify(f"Не понял хоткей {text}")
-                continue
-            mods, vk = combo
-            if user32.RegisterHotKey(None, hotkey_id, mods | MOD_NOREPEAT, vk):
-                self.actions[hotkey_id] = action
-                continue
-            code = ctypes.get_last_error()
-            log(f"RegisterHotKey '{text}' failed with {code}")
-            if code == ERROR_HOTKEY_ALREADY_REGISTERED:
-                notify(f"Хоткей {fmt_hotkey(text)} занят другой программой")
-            else:
-                notify(f"Не удалось назначить {fmt_hotkey(text)}")
+    def _supervise(self):
+        while not self._shutdown:
+            worker = threading.Thread(target=self._loop, name="hotkey", daemon=True)
+            self._worker = worker
+            worker.start()
+            worker.join()
+            if self._shutdown:
+                break
+            log("hotkey thread exited, restarting")
+            time.sleep(0.5)
 
     def _loop(self):
         self.thread_id = kernel32.GetCurrentThreadId()
         msg = wintypes.MSG()
+        # Peek создаёт очередь потока: без неё PostThreadMessage не доходит.
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
-        self._register_all()
-        self.ready.set()
+        try:
+            if self._shutdown:
+                return
+            self._starts += 1
+            reason = "start" if self._starts == 1 else "restart"
+            self._last_force = time.time()
+            self._register_all(reason)
+            self.ready.set()
+            # hwnd NULL: Windows игнорирует nIDEvent и возвращает свой id. Окно сообщений
+            # без HWND не получает WM_POWERBROADCAST, поэтому живость регистрации проверяем сами.
+            self._timer_id = user32.SetTimer(None, 0, HOTKEY_TIMER_MS, None)
+            if not self._timer_id:
+                log(f"hotkey timer failed: {ctypes.get_last_error()}")
+            while not self._shutdown:
+                result = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if result == 0:
+                    break
+                if result == -1:
+                    log(f"GetMessageW failed: {ctypes.get_last_error()}")
+                    continue
+                message = int(msg.message)
+                if message == WM_HOTKEY:
+                    # Право выйти наперед есть только у этого потока и только пока он не вернулся в GetMessage.
+                    # Оверлей создаётся позже, на другом потоке.
+                    user32.AllowSetForegroundWindow(ASFW_ANY)
+                    action = self.actions.get(int(msg.wParam))
+                    if action is not None:
+                        try:
+                            action()
+                        except Exception as e:
+                            log(f"hotkey action failed: {e}")
+                elif message == WM_APP_RELOAD:
+                    self._register_all("reload")
+                elif message == WM_APP_STOP:
+                    break
+                elif message == WM_TIMER and self._timer_id and int(msg.wParam) == int(self._timer_id):
+                    self._on_timer()
+        except Exception as e:
+            log(f"hotkey thread failed: {e}")
+        finally:
+            self.ready.set()
+            if self._timer_id:
+                user32.KillTimer(None, self._timer_id)
+                self._timer_id = 0
+            self._unregister_all()
+            self.thread_id = 0
+
+    def _on_timer(self):
+        try:
+            ensure_printscreen_free()
+        except Exception as e:
+            log(f"snipping key check failed: {e}")
+        if not self._inbox.empty():
+            self._register_all("reload")
+            return
+        if self.paused:
+            return
+        if time.time() - self._last_force >= HOTKEY_FORCE_EVERY:
+            self._last_force = time.time()
+            self._register_all("force")
+            return
+        self._probe()
+
+    def _probe(self):
+        # Второй id на то же сочетание даёт 1409, пока регистрация наша.
+        # Успех значит, что Windows её снял и нажатия больше не приходят.
+        lost = False
+        for hotkey_id, (text, _action) in enumerate(self.bindings, start=1):
+            combo = parse_hotkey(text)
+            if combo is None:
+                continue
+            mods, vk = combo
+            probe_id = hotkey_id + 1000
+            if user32.RegisterHotKey(None, probe_id, mods | MOD_NOREPEAT, vk):
+                user32.UnregisterHotKey(None, probe_id)
+                lost = True
+                break
+            code = ctypes.get_last_error()
+            if code != ERROR_HOTKEY_ALREADY_REGISTERED:
+                lost = True
+                break
+        if not lost:
+            self._lost_logged = False
+            self._restore_logged = False
+            return
+        if not self._lost_logged:
+            log("hotkey registration dropped, restoring")
+            self._lost_logged = True
+        self._register_all("restore")
+        names = [text for text, _action in self.bindings if parse_hotkey(text) is not None]
+        if names and len(self.actions) == len(names):
+            if not self._restore_logged:
+                log("hotkey restored: " + ", ".join(names))
+                self._restore_logged = True
+        else:
+            self._restore_logged = False
+
+    def _unregister_all(self):
+        ids = set(self.actions)
+        ids.update(range(1, len(self.bindings) + 1))
+        for hotkey_id in ids:
+            user32.UnregisterHotKey(None, int(hotkey_id))
+            user32.UnregisterHotKey(None, int(hotkey_id) + 1000)
+        self.actions = {}
+
+    def _register_all(self, reason):
+        acks = []
         while True:
-            result = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
-            if result in (0, -1):
+            try:
+                kind, payload, ack = self._inbox.get_nowait()
+            except queue.Empty:
                 break
-            if msg.message == WM_HOTKEY:
-                action = self.actions.get(msg.wParam)
-                if action is not None:
-                    action()
-            elif msg.message == WM_APP_RELOAD:
-                self._register_all()
-            elif msg.message == WM_APP_STOP:
-                break
+            if kind == "bind" and payload is not None:
+                self.bindings = list(payload)
+            elif kind == "pause":
+                self.paused = True
+            elif kind == "resume":
+                self.paused = False
+            if ack is not None:
+                acks.append(ack)
         self._unregister_all()
+        try:
+            if not self.paused:
+                self._install(reason)
+        finally:
+            for ack in acks:
+                ack.set()
+
+    def _install(self, reason):
+        ok = []
+        fail = []
+        for hotkey_id, (text, action) in enumerate(self.bindings, start=1):
+            combo = parse_hotkey(text)
+            if combo is None:
+                log(f"hotkey '{text}' not recognized")
+                if reason in ("start", "restart", "reload"):
+                    notify(f"Не понял хоткей {text}")
+                continue
+            mods, vk = combo
+            if user32.RegisterHotKey(None, hotkey_id, mods | MOD_NOREPEAT, vk):
+                self.actions[hotkey_id] = action
+                ok.append(text)
+                continue
+            code = ctypes.get_last_error()
+            fail.append((text, code))
+        signature = (tuple(ok), tuple(fail))
+        changed = signature != self._signature
+        if ok and not fail:
+            if reason == "start":
+                log("hotkey on (start): " + ", ".join(ok))
+            elif reason == "restart":
+                log("hotkey on (restart): " + ", ".join(ok))
+            elif reason == "reload" and changed:
+                log("hotkey on: " + ", ".join(ok))
+            elif reason == "force" and changed:
+                log("hotkey re-registered: " + ", ".join(ok))
+        if fail and (changed or reason in ("start", "restart", "reload")):
+            for text, code in fail:
+                log(f"RegisterHotKey '{text}' failed with {code}")
+                if reason in ("start", "restart", "reload"):
+                    if code == ERROR_HOTKEY_ALREADY_REGISTERED:
+                        notify(f"Хоткей {fmt_hotkey(text)} занят другой программой")
+                    else:
+                        notify(f"Не удалось назначить {fmt_hotkey(text)}")
+        self._signature = signature
 
 
 hotkeys = HotkeyManager()
@@ -393,75 +634,370 @@ def copy_image_to_clipboard(image):
         user32.CloseClipboard()
 
 
-def select_region(hint):
-    """Затемняет экран и даёт выделить область мышью. Возвращает (region, кадр) или None."""
+_grab_gate = threading.Lock()
+_open_selection = {"win": None}
+
+
+def _screen_geometry(vw, vh, vx, vy):
+    # Отрицательный x (монитор слева от основного) нельзя писать как "+-100": Tk это не принимает.
+    return f"{int(vw)}x{int(vh)}{int(vx):+d}{int(vy):+d}"
+
+
+def _dim_image(image):
+    arr = np.asarray(image.convert("RGB"), dtype=np.uint16)
+    arr = (arr * 45) // 100
+    return Image.fromarray(arr.astype(np.uint8), "RGB")
+
+
+class _EarlyGrab:
+    """Полный кадр в фоне. Если он не успел до оверлея — выбрасываем: в нём уже может быть сам оверлей."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.image = None
+        self.discard = False
+        self.done = threading.Event()
+
+    def start(self):
+        if not _grab_gate.acquire(blocking=False):
+            log("grab skipped, previous grab still running")
+            self.done.set()
+            return
+
+        def work():
+            img = None
+            try:
+                img = ImageGrab.grab(all_screens=True, include_layered_windows=True).convert("RGB")
+            except Exception as e:
+                log(f"grab failed: {e}")
+            finally:
+                with self._lock:
+                    if img is not None and not self.discard:
+                        self.image = img
+                _grab_gate.release()
+                self.done.set()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def take_or_discard(self, wait=0.3):
+        self.done.wait(wait)
+        with self._lock:
+            if self.image is not None:
+                return self.image
+            self.discard = True
+            return None
+
+
+def grab_bbox(bbox, timeout):
+    """Один захват за раз. Зависший ImageGrab не держит select_lock: по таймауту отпускаем хоткей."""
+    deadline = time.time() + timeout
+    if not _grab_gate.acquire(timeout=max(0.05, timeout)):
+        log("grab skipped, previous grab still running")
+        return None
+    remaining = deadline - time.time()
+    if remaining <= 0:
+        _grab_gate.release()
+        log("grab skipped, previous grab still running")
+        return None
+    box = {}
+
+    def work():
+        try:
+            box["img"] = ImageGrab.grab(
+                bbox=bbox, all_screens=True, include_layered_windows=True
+            ).convert("RGB")
+        except Exception as e:
+            box["error"] = e
+        finally:
+            _grab_gate.release()
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(remaining)
+    if worker.is_alive():
+        log("grab timed out")
+        return None
+    if "error" in box:
+        log(f"grab failed: {box['error']}")
+        return None
+    return box.get("img")
+
+
+class UiHub:
+    """Один Tk на главном потоке.
+
+    Второй Tk() зависает внутри Tcl ещё до окна и не отпускает select_lock: хоткей молчит
+    до перезапуска. Интерпретатор с чужого потока ещё и роняет процесс при выходе (Tcl_AsyncDelete).
+    Трей живёт в своём цикле, этот крутит mainloop.
+    """
+
+    def __init__(self):
+        self.root = None
+        self.ready = threading.Event()
+        self._thread = None
+        self._stopped = False
+
+    def start(self):
+        if self.root is not None:
+            return
+        if threading.current_thread() is not threading.main_thread():
+            log("ui start ignored off the main thread")
+            return
+        self._stopped = False
+        self.ready.clear()
+        tk.NoDefaultRoot()
+        root = tk.Tk()
+        root.withdraw()
+        self.root = root
+        self._thread = threading.current_thread()
+        self.ready.set()
+
+    def run(self):
+        root = self.root
+        if root is None:
+            return
+        try:
+            root.mainloop()
+        finally:
+            self._destroy()
+
+    def _destroy(self):
+        root = self.root
+        self.root = None
+        if root is None:
+            return
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+    def stop(self):
+        if self._stopped:
+            return
+        self._stopped = True
+        root = self.root
+        if root is None:
+            return
+        try:
+            if threading.current_thread() is self._thread:
+                root.quit()
+            else:
+                root.after(0, root.quit)
+        except Exception:
+            pass
+
+    def call(self, fn, timeout=None):
+        # С потока UI wait ждал бы собственный after. Это вечный замок, поэтому fn здесь вызывается сразу.
+        if self._thread is not None and threading.current_thread() is self._thread:
+            return fn()
+        if self.root is None or self._thread is None:
+            raise RuntimeError("ui thread is down")
+        box = {}
+        done = threading.Event()
+
+        def wrapper():
+            try:
+                box["value"] = fn()
+            except Exception as exc:
+                box["error"] = exc
+            finally:
+                done.set()
+
+        try:
+            self.root.after(0, wrapper)
+        except Exception as exc:
+            raise RuntimeError("ui thread is down") from exc
+
+        deadline = None if timeout is None else time.time() + timeout
+        while not done.is_set():
+            remain = 0.5 if deadline is None else min(0.5, max(0.0, deadline - time.time()))
+            if done.wait(remain):
+                break
+            if self._stopped or self.root is None:
+                raise RuntimeError("ui thread is down")
+            if deadline is not None and time.time() >= deadline:
+                raise TimeoutError("ui call timed out")
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
+
+ui = UiHub()
+
+
+def _raise_selection():
+    win = _open_selection.get("win")
+    if win is None:
+        return False
+    try:
+        if not win.winfo_exists():
+            _open_selection["win"] = None
+            return False
+        win.lift()
+        win.focus_force()
+        hwnd = int(win.winfo_id())
+        user32.SetForegroundWindow(hwnd)
+        user32.SetWindowPos(
+            hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+        )
+        return True
+    except Exception as e:
+        log(f"raise selection failed: {e}")
+        return False
+
+
+def _select_on_ui(hint, need_image):
+    vx, vy, vw, vh = virtual_screen()
+    if vw < 16 or vh < 16:
+        log(f"virtual screen is {vw}x{vh}")
+        return None
+
+    frozen = None
+    if need_image:
+        early = _EarlyGrab()
+        early.start()
+        frozen = early.take_or_discard(0.3)
+        if frozen is not None and frozen.size != (vw, vh):
+            log(f"grab size {frozen.size} != screen {(vw, vh)}, will recapture")
+            frozen = None
+
+    top = tk.Toplevel(ui.root)
+    _open_selection["win"] = top
+    top.overrideredirect(True)
+    top.geometry(_screen_geometry(vw, vh, vx, vy))
+    top.attributes("-topmost", True)
+    top.config(cursor="crosshair")
+    if frozen is None:
+        top.attributes("-alpha", 0.45)
+        top.configure(bg="black")
+
+    canvas = tk.Canvas(top, width=vw, height=vh, highlightthickness=0, bd=0, bg="black")
+    canvas.pack()
+    if frozen is not None:
+        try:
+            photo = ImageTk.PhotoImage(_dim_image(frozen), master=canvas)
+            top._photo = photo
+            canvas.create_image(0, 0, image=photo, anchor="nw")
+        except Exception as e:
+            log(f"dim preview failed: {e}")
+            top.attributes("-alpha", 0.45)
+    canvas.create_text(
+        vw // 2, 40, text=hint + "   (Esc — отмена)", fill="#ffffff", font=("Segoe UI", 16)
+    )
+
+    start = {}
+    result = {}
+    shapes = {"rect": None, "label": None}
+
+    def on_press(event):
+        start["x"], start["y"] = event.x, event.y
+
+    def on_drag(event):
+        if "x" not in start:
+            return
+        x0, y0 = start["x"], start["y"]
+        x1, y1 = event.x, event.y
+        if shapes["rect"] is None:
+            shapes["rect"] = canvas.create_rectangle(x0, y0, x1, y1, outline="#ff3b3b", width=2)
+            shapes["label"] = canvas.create_text(0, 0, text="", fill="#ffffff", font=("Segoe UI", 11))
+        else:
+            canvas.coords(shapes["rect"], x0, y0, x1, y1)
+        canvas.itemconfig(shapes["label"], text=f"{abs(x1 - x0)} x {abs(y1 - y0)}")
+        canvas.coords(shapes["label"], min(x0, x1) + 40, min(y0, y1) - 12)
+
+    def on_release(event):
+        if "x" not in start:
+            top.destroy()
+            return
+        x0, y0 = start["x"], start["y"]
+        x1, y1 = event.x, event.y
+        x, y = min(x0, x1), min(y0, y1)
+        w, h = abs(x1 - x0), abs(y1 - y0)
+        w -= w % 2
+        h -= h % 2
+        if w >= 16 and h >= 16:
+            result["region"] = (x + vx, y + vy, w, h)
+            result["crop"] = (x, y, x + w, y + h)
+        top.destroy()
+
+    def cancel(_event=None):
+        top.destroy()
+
+    canvas.bind("<ButtonPress-1>", on_press)
+    canvas.bind("<B1-Motion>", on_drag)
+    canvas.bind("<ButtonRelease-1>", on_release)
+    top.bind("<Escape>", cancel)
+    canvas.bind("<Escape>", cancel)
+    top.bind("<Button-3>", cancel)
+    canvas.bind("<Button-3>", cancel)
+    top.update_idletasks()
+    hwnd = int(top.winfo_id())
+    user32.SetForegroundWindow(hwnd)
+    user32.SetWindowPos(hwnd, HWND_TOPMOST, int(vx), int(vy), int(vw), int(vh), SWP_SHOWWINDOW)
+    top.lift()
+    top.focus_force()
+    try:
+        top.wait_window()
+    finally:
+        if _open_selection.get("win") is top:
+            _open_selection["win"] = None
+        try:
+            if top.winfo_exists():
+                top.destroy()
+        except Exception:
+            pass
+
+    if "region" not in result:
+        return None
+    picked = {"region": result["region"], "crop": result["crop"]}
+    if frozen is not None:
+        picked["frozen"] = frozen
+    return picked
+
+
+def select_region(hint, need_image=True):
+    """Затемняет экран и даёт выделить область мышью. Возвращает {region, image} или None."""
+    if ui.root is None:
+        log("hotkey ignored: ui is down")
+        return None
     if not select_lock.acquire(blocking=False):
+        raised = False
+        try:
+            raised = bool(ui.call(_raise_selection, timeout=1))
+        except Exception as e:
+            log(f"raise selection failed: {e}")
+        if raised:
+            log("hotkey: raised open selection")
+        else:
+            log("hotkey ignored: selection busy")
+            notify("Выделение уже открыто")
         return None
     try:
-        vx, vy, vw, vh = virtual_screen()
-        shot = ImageGrab.grab(all_screens=True, include_layered_windows=True).convert("RGB")
-        dimmed = shot.point(lambda p: p * 45 // 100)
-
-        root = tk.Tk()
-        root.overrideredirect(True)
-        root.geometry(f"{vw}x{vh}+{vx}+{vy}")
-        root.attributes("-topmost", True)
-        root.config(cursor="crosshair")
-
-        canvas = tk.Canvas(root, width=vw, height=vh, highlightthickness=0, bd=0, bg="black")
-        canvas.pack()
-        photo = ImageTk.PhotoImage(dimmed)
-        canvas.create_image(0, 0, image=photo, anchor="nw")
-        canvas.create_text(
-            vw // 2, 40, text=hint + "   (Esc — отмена)", fill="#ffffff", font=("Segoe UI", 16)
-        )
-
-        start = {}
-        result = {}
-        shapes = {"rect": None, "label": None}
-
-        def on_press(event):
-            start["x"], start["y"] = event.x, event.y
-
-        def on_drag(event):
-            if "x" not in start:
-                return
-            x0, y0 = start["x"], start["y"]
-            x1, y1 = event.x, event.y
-            if shapes["rect"] is None:
-                shapes["rect"] = canvas.create_rectangle(x0, y0, x1, y1, outline="#ff3b3b", width=2)
-                shapes["label"] = canvas.create_text(0, 0, text="", fill="#ffffff", font=("Segoe UI", 11))
-            else:
-                canvas.coords(shapes["rect"], x0, y0, x1, y1)
-            canvas.itemconfig(shapes["label"], text=f"{abs(x1 - x0)} x {abs(y1 - y0)}")
-            canvas.coords(shapes["label"], min(x0, x1) + 40, min(y0, y1) - 12)
-
-        def on_release(event):
-            if "x" not in start:
-                root.destroy()
-                return
-            x0, y0 = start["x"], start["y"]
-            x1, y1 = event.x, event.y
-            x, y = min(x0, x1), min(y0, y1)
-            w, h = abs(x1 - x0), abs(y1 - y0)
-            w -= w % 2
-            h -= h % 2
-            if w >= 16 and h >= 16:
-                result["region"] = (x + vx, y + vy, w, h)
-                result["crop"] = (x, y, x + w, y + h)
-            root.destroy()
-
-        canvas.bind("<ButtonPress-1>", on_press)
-        canvas.bind("<B1-Motion>", on_drag)
-        canvas.bind("<ButtonRelease-1>", on_release)
-        root.bind("<Escape>", lambda e: root.destroy())
-        root.bind("<Button-3>", lambda e: root.destroy())
-        root.focus_force()
-        root.mainloop()
-
-        if "region" not in result:
+        picked = ui.call(lambda: _select_on_ui(hint, need_image))
+        if not picked:
+            log("selection cancelled")
             return None
-        return {"region": result["region"], "image": shot.crop(result["crop"])}
+        region = picked["region"]
+        if not need_image:
+            log(f"selection {region[2]}x{region[3]}")
+            return {"region": region, "image": None}
+        image = None
+        frozen = picked.get("frozen")
+        crop = picked.get("crop")
+        if frozen is not None and crop is not None:
+            try:
+                image = frozen.crop(crop)
+            except Exception as e:
+                log(f"crop failed: {e}")
+        if image is None:
+            x, y, w, h = region
+            image = grab_bbox((x, y, x + w, y + h), timeout=2.5)
+        if image is None:
+            log("screenshot grab failed")
+            notify("Не удалось снять экран, попробуй ещё раз")
+            return None
+        log(f"selection {region[2]}x{region[3]}")
+        return {"region": region, "image": image}
     except Exception as e:
         log(f"region select failed: {e}")
         return None
@@ -471,8 +1007,9 @@ def select_region(hint):
 
 def take_screenshot(icon_=None, item=None):
     def worker():
-        selection = select_region("Выдели область для скриншота")
-        if selection is None:
+        log("hotkey: screenshot")
+        selection = select_region("Выдели область для скриншота", need_image=True)
+        if selection is None or selection.get("image") is None:
             return
         try:
             os.makedirs(cfg["screenshot_dir"], exist_ok=True)
@@ -631,54 +1168,102 @@ class AudioRecorder:
 
 
 class RecIndicator:
-    """Индикатор активной записи: минимизированное окно в панели задач,
-    которое моргает (флешится) через FlashWindowEx, пока идёт запись."""
+    """Индикатор записи на общем UI-потоке.
+
+    Свой Tk() со второго потока зависал внутри Tcl и больше не отпускал запись.
+    Toplevel скрытого корня сам в панель задач не попадает: отцепляем владельца
+    и ставим WS_EX_APPWINDOW, иначе FlashWindowEx моргает кнопке, которой нет.
+    """
 
     def __init__(self):
-        self._root = None
+        self._win = None
+        self._hwnd = None
         self._stop_evt = threading.Event()
-        self._thread = None
-        self._ready = threading.Event()
 
     def start(self):
         self._stop_evt.clear()
-        self._ready.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-        self._ready.wait(timeout=2)
-
-    def _run(self):
-        root = tk.Tk()
-        self._root = root
-        root.title("Идёт запись экрана")
         try:
-            root.iconbitmap(os.path.join(app_dir(), "icon.ico"))
+            ui.call(self._open, timeout=3)
+        except Exception as e:
+            log(f"record indicator failed: {e}")
+
+    def _taskbar_hwnd(self, win):
+        client = wintypes.HWND(int(win.winfo_id()))
+        frame = user32.GetParent(client)
+        hwnd = frame or client
+        # Владелец — скрытый root. Пока он есть, свёрнутое окно не получает кнопку.
+        user32.SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0)
+        style = int(user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
+        style = (style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+        user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style)
+        user32.SetWindowPos(
+            hwnd, None, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        )
+        return hwnd
+
+    def _open(self):
+        self._close()
+        if ui.root is None:
+            return
+        win = tk.Toplevel(ui.root)
+        self._win = win
+        win.title("Идёт запись экрана")
+        try:
+            win.iconbitmap(os.path.join(app_dir(), "icon.ico"))
         except Exception:
             pass
-        root.geometry("320x90")
-        tk.Label(root, text="Идёт запись экрана...", pady=18, font=("Segoe UI", 12)).pack()
-        root.protocol("WM_DELETE_WINDOW", root.iconify)
-        root.update_idletasks()
-        hwnd = root.winfo_id()
-        root.iconify()
-
+        win.geometry("320x90")
+        win.resizable(False, False)
+        tk.Label(win, text="Идёт запись экрана...", pady=18, font=("Segoe UI", 12)).pack()
+        win.protocol("WM_DELETE_WINDOW", win.iconify)
+        win.update_idletasks()
+        hwnd = self._taskbar_hwnd(win)
+        self._hwnd = hwnd
+        win.iconify()
         info = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, FLASHW_TRAY | FLASHW_TIMER, 0, 500)
         user32.FlashWindowEx(ctypes.byref(info))
-        self._ready.set()
 
         def check_stop():
+            if self._win is not win:
+                return
             if self._stop_evt.is_set():
+                self._close()
+                return
+            try:
+                win.after(200, check_stop)
+            except Exception:
+                pass
+
+        win.after(200, check_stop)
+
+    def _close(self):
+        win = self._win
+        hwnd = self._hwnd
+        self._win = None
+        self._hwnd = None
+        if hwnd:
+            try:
                 stop_info = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, FLASHW_STOP, 0, 0)
                 user32.FlashWindowEx(ctypes.byref(stop_info))
-                root.destroy()
-                return
-            root.after(200, check_stop)
-
-        root.after(0, check_stop)
-        root.mainloop()
+            except Exception:
+                pass
+        if win is None:
+            return
+        try:
+            if win.winfo_exists():
+                win.destroy()
+        except Exception:
+            pass
 
     def stop(self):
         self._stop_evt.set()
+        if ui.root is None:
+            return
+        try:
+            ui.call(self._close, timeout=2)
+        except Exception as e:
+            log(f"record indicator stop failed: {e}")
 
 
 rec_indicator = RecIndicator()
@@ -811,15 +1396,19 @@ def _stop_recording():
 def toggle_recording(icon_=None, item=None):
     def worker():
         if not toggle_lock.acquire(blocking=False):
+            log("hotkey ignored: recording busy")
             return
         try:
             if state["proc"] is None:
-                selection = select_region("Выдели область для записи")
+                log("hotkey: record")
+                # Пиксели записи не нужны. Захват кадра здесь держал lock, пока ImageGrab висел.
+                selection = select_region("Выдели область для записи", need_image=False)
                 if selection is None:
                     return
                 time.sleep(0.25)
                 _start_recording(selection["region"])
             else:
+                log("hotkey: stop record")
                 _stop_recording()
         except Exception as e:
             log(f"toggle failed: {e}")
@@ -830,14 +1419,23 @@ def toggle_recording(icon_=None, item=None):
     threading.Thread(target=worker, daemon=True).start()
 
 
+def _ask_dir(title, initial):
+    top = tk.Toplevel(ui.root)
+    top.withdraw()
+    try:
+        top.attributes("-topmost", True)
+        return filedialog.askdirectory(title=title, initialdir=initial, parent=top)
+    finally:
+        try:
+            top.destroy()
+        except Exception:
+            pass
+
+
 def choose_dir(cfg_key, title):
     def worker():
         try:
-            root = tk.Tk()
-            root.withdraw()
-            root.attributes("-topmost", True)
-            path = filedialog.askdirectory(title=title, initialdir=cfg[cfg_key], parent=root)
-            root.destroy()
+            path = ui.call(lambda: _ask_dir(title, cfg.get(cfg_key, "")))
         except Exception as e:
             log(f"dir dialog failed: {e}")
             return
@@ -854,65 +1452,87 @@ def choose_dir(cfg_key, title):
     threading.Thread(target=worker, daemon=True).start()
 
 
+def _rebind_dialog(title):
+    result = {}
+    pressed_mods = []
+    root = tk.Toplevel(ui.root)
+    try:
+        root.title(title)
+        root.geometry("400x150")
+        root.resizable(False, False)
+        root.attributes("-topmost", True)
+        root.configure(bg="#202020")
+        root.update_idletasks()
+        set_dark_titlebar(root.winfo_id())
+        tk.Label(
+            root, text="Нажми новое сочетание клавиш", font=("Segoe UI", 12), bg="#202020", fg="#f0f0f0"
+        ).pack(pady=(34, 8))
+        tk.Label(root, text="Esc — отмена", font=("Segoe UI", 9), bg="#202020", fg="#9a9a9a").pack()
+
+        def finish(vk):
+            try:
+                if not root.winfo_exists():
+                    return
+            except Exception:
+                return
+            name = vk_to_name(vk)
+            if name is None:
+                return
+            if name != "esc":
+                result["hotkey"] = "+".join(pressed_mods + [name])
+            root.destroy()
+
+        def on_press(event):
+            mod = MODIFIER_VKS.get(event.keycode)
+            if mod is not None:
+                if mod not in pressed_mods:
+                    pressed_mods.append(mod)
+                return
+            finish(event.keycode)
+
+        def on_release(event):
+            # PrtScn Windows присылает только на отпускании, поэтому ловим и это событие
+            mod = MODIFIER_VKS.get(event.keycode)
+            if mod is not None:
+                return
+            finish(event.keycode)
+
+        root.bind("<KeyPress>", on_press)
+        root.bind("<KeyRelease>", on_release)
+        # Крестик закрывает диалог. Иначе регистрация снята, а вернуть её некому.
+        root.protocol("WM_DELETE_WINDOW", root.destroy)
+        user32.SetForegroundWindow(int(root.winfo_id()))
+        root.lift()
+        root.focus_force()
+        root.grab_set()
+        # Общий mainloop уже крутится. Второй здесь вешает Tcl навсегда.
+        root.wait_window()
+    finally:
+        try:
+            if root.winfo_exists():
+                root.destroy()
+        except Exception:
+            pass
+    return result.get("hotkey")
+
+
 def rebind_hotkey(cfg_key, title):
     def worker():
-        result = {}
-        pressed_mods = []
         hotkeys.pause()
         try:
-            root = tk.Tk()
-            root.title(title)
-            root.geometry("400x150")
-            root.resizable(False, False)
-            root.attributes("-topmost", True)
-            root.protocol("WM_DELETE_WINDOW", lambda: None)
-            root.configure(bg="#202020")
-            root.update_idletasks()
-            set_dark_titlebar(root.winfo_id())
-            tk.Label(
-                root, text="Нажми новое сочетание клавиш", font=("Segoe UI", 12), bg="#202020", fg="#f0f0f0"
-            ).pack(pady=(34, 8))
-            tk.Label(root, text="Esc — отмена", font=("Segoe UI", 9), bg="#202020", fg="#9a9a9a").pack()
-
-            def finish(vk):
-                name = vk_to_name(vk)
-                if name is None:
-                    return
-                if name != "esc":
-                    result["hotkey"] = "+".join(pressed_mods + [name])
-                root.destroy()
-
-            def on_press(event):
-                mod = MODIFIER_VKS.get(event.keycode)
-                if mod is not None:
-                    if mod not in pressed_mods:
-                        pressed_mods.append(mod)
-                    return
-                finish(event.keycode)
-
-            def on_release(event):
-                # PrtScn Windows присылает только на отпускании, поэтому ловим и это событие
-                mod = MODIFIER_VKS.get(event.keycode)
-                if mod is not None:
-                    return
-                finish(event.keycode)
-
-            root.bind("<KeyPress>", on_press)
-            root.bind("<KeyRelease>", on_release)
-            root.focus_force()
-            root.grab_set()
-            root.mainloop()
-        except Exception as e:
-            log(f"rebind dialog failed: {e}")
-
-        hotkey = result.get("hotkey")
-        if hotkey and parse_hotkey(hotkey) is not None:
-            cfg[cfg_key] = hotkey
-            save_config()
-            notify(f"Новый хоткей: {fmt_hotkey(hotkey)}")
-        hotkeys.resume()
-        apply_hotkeys()
-        refresh_menu()
+            hotkey = None
+            try:
+                hotkey = ui.call(lambda: _rebind_dialog(title))
+            except Exception as e:
+                log(f"rebind dialog failed: {e}")
+            if hotkey and parse_hotkey(hotkey) is not None:
+                cfg[cfg_key] = hotkey
+                save_config()
+                notify(f"Новый хоткей: {fmt_hotkey(hotkey)}")
+        finally:
+            hotkeys.resume()
+            apply_hotkeys()
+            refresh_menu()
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -1133,6 +1753,7 @@ def quit_app(icon_=None, item=None):
         except Exception:
             pass
     hotkeys.stop()
+    ui.stop()
     if icon is not None:
         icon.stop()
 
@@ -1217,15 +1838,31 @@ def main():
     load_config()
     if is_admin():
         migrate_autostart()
-    icon = pystray.Icon(APP_NAME, make_icon_image(False), APP_NAME, build_menu())
-    hotkeys.start([
-        (cfg["screenshot_hotkey"], take_screenshot),
-        (cfg["record_hotkey"], toggle_recording),
-    ])
-    log(f"app started (v{APP_VERSION})")
-    warm_up_ffmpeg()
-    threading.Timer(20.0, lambda: check_updates(manual=False)).start()
-    icon.run()
+    ensure_printscreen_free()
+    icon = None
+    try:
+        ui.start()
+        icon = pystray.Icon(APP_NAME, make_icon_image(False), APP_NAME, build_menu())
+        hotkeys.start([
+            (cfg["screenshot_hotkey"], take_screenshot),
+            (cfg["record_hotkey"], toggle_recording),
+        ])
+        log(f"app started (v{APP_VERSION})")
+        warm_up_ffmpeg()
+        updater = threading.Timer(20.0, lambda: check_updates(manual=False))
+        updater.daemon = True
+        updater.start()
+        # Трей в своём цикле. Tk остаётся на главном потоке: так Tcl не паникует при выходе.
+        icon.run_detached()
+        ui.run()
+    finally:
+        hotkeys.stop()
+        ui.stop()
+        if icon is not None:
+            try:
+                icon.stop()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
