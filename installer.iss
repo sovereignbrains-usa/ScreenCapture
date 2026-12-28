@@ -1,5 +1,5 @@
 #define MyAppName "ScreenCapture"
-#define MyAppVersion "1.4.2"
+#define MyAppVersion "1.4.3"
 #define MyAppExeName "ScreenCapture.exe"
 
 [Setup]
@@ -18,6 +18,11 @@ ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\{#MyAppExeName}
 DisableDirPage=yes
 DisableWelcomePage=no
+CloseApplications=force
+RestartApplications=no
+VersionInfoVersion={#MyAppVersion}
+VersionInfoProductName={#MyAppName}
+VersionInfoDescription={#MyAppName} Setup
 
 [Languages]
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
@@ -39,17 +44,6 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Запустить {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
-
-
-[Code]
-function InitializeSetup(): Boolean;
-var
-  ResultCode: Integer;
-begin
-  Exec(ExpandConstant('{cmd}'), '/C taskkill /IM ScreenCapture.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Result := True;
-end;
-
 [UninstallRun]
-Filename: "{cmd}"; Parameters: "/C taskkill /IM {#MyAppExeName} /F"; Flags: runhidden; RunOnceId: "KillApp"
-Filename: "{cmd}"; Parameters: "/C schtasks /Delete /TN {#MyAppName} /F"; Flags: runhidden; RunOnceId: "DeleteAutostartTask"
+Filename: "{sys}\taskkill.exe"; Parameters: "/IM {#MyAppExeName} /F"; Flags: runhidden; RunOnceId: "KillApp"
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN {#MyAppName} /F"; Flags: runhidden; RunOnceId: "DeleteAutostartTask"

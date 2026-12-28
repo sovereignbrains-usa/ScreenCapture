@@ -27,7 +27,7 @@ import tray_menu
 from tray_menu import SEPARATOR, Row
 
 APP_NAME = "ScreenCapture"
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.4.3"
 GITHUB_REPO = "sovereignbrains-usa/ScreenCapture"
 FRAMERATE = "50"
 ENCODE_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
@@ -1702,6 +1702,17 @@ def check_updates(manual=False):
     threading.Thread(target=worker, daemon=True).start()
 
 
+def _installer_intact(path):
+    """Антивирус забирает файл через миг после записи. Проверить надо до выхода из приложения."""
+    time.sleep(2)
+    try:
+        with open(path, "rb") as f:
+            return f.read(2) == b"MZ"
+    except OSError as e:
+        log(f"installer is not readable: {e}")
+        return False
+
+
 def install_update(icon_=None, item=None):
     info = state.get("update")
     if not info:
@@ -1717,6 +1728,9 @@ def install_update(icon_=None, item=None):
         except Exception as e:
             log(f"update download failed: {e}")
             notify("Не удалось скачать обновление", important=True)
+            return
+        if not _installer_intact(target):
+            notify("Антивирус заблокировал установщик, осталась текущая версия", important=True)
             return
 
         runner = os.path.join(tempfile.gettempdir(), f"{APP_NAME}-update.bat")
