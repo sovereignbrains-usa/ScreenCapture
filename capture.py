@@ -21,9 +21,13 @@ import numpy as np
 import pystray
 import soundcard as sc
 from PIL import Image, ImageDraw, ImageGrab, ImageTk
+from pystray import _win32 as tray_backend
+
+import tray_menu
+from tray_menu import SEPARATOR, Row
 
 APP_NAME = "ScreenCapture"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
 GITHUB_REPO = "sovereignbrains/ScreenCapture"
 FRAMERATE = "50"
 ENCODE_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
@@ -38,6 +42,7 @@ DEFAULTS = {
     "record_hotkey": "ctrl+print screen",
     "screenshot_dir": os.path.join(os.path.expanduser("~"), "Desktop", "Capture", "Screenshots"),
     "video_dir": os.path.join(os.path.expanduser("~"), "Desktop", "Capture", "Recordings"),
+    "notifications": True,
 }
 
 HOTKEY_LABELS = {"print screen": "PrtScn", "ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "win": "Win"}
@@ -133,6 +138,9 @@ state = {
     "audio": None,
     "paths": None,
     "update": None,
+    "update_note": "",
+    "autostart": None,
+    "record_started": 0.0,
 }
 toggle_lock = threading.Lock()
 select_lock = threading.Lock()
@@ -148,7 +156,11 @@ def log(msg):
         pass
 
 
-def notify(message):
+def notify(message, important=False):
+    """important — отказ или ответ на прямую просьбу: виден и при выключенных уведомлениях,
+    иначе нажатие выглядит так, будто ничего не произошло."""
+    if not important and not cfg.get("notifications", True):
+        return
     try:
         if icon is not None:
             icon.notify(message, APP_NAME)
@@ -164,7 +176,10 @@ def load_config():
             saved = json.load(f)
         for key in DEFAULTS:
             value = saved.get(key)
-            if isinstance(value, str) and value.strip():
+            if isinstance(DEFAULTS[key], bool):
+                if isinstance(value, bool):
+                    cfg[key] = value
+            elif isinstance(value, str) and value.strip():
                 cfg[key] = value
     except FileNotFoundError:
         pass
@@ -218,12 +233,44 @@ def set_dark_titlebar(hwnd):
 
 
 def make_icon_image(recording=False):
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    """Рисуется сразу в размере трея: кадр 64 px, сжатый Windows до 16, терял кольцо."""
+    size = max(16, user32.GetSystemMetrics(49))  # SM_CXSMICON
+    k = 8
+    full = size * k
+    ring = max(1.25, size / 14) * k
+    img = Image.new("RGBA", (full, full), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    draw.ellipse((2, 2, 62, 62), fill=(30, 30, 34, 255), outline=(235, 235, 235, 255), width=3)
-    dot = (225, 45, 45, 255) if recording else (205, 205, 210, 255)
-    draw.ellipse((20, 20, 44, 44), fill=dot)
-    return img
+    draw.ellipse((0, 0, full - 1, full - 1), fill=(235, 235, 235, 255))
+    draw.ellipse((ring, ring, full - 1 - ring, full - 1 - ring), fill=(30, 30, 34, 255))
+    r = full * (0.25 if recording else 0.2)
+    dot = (255, 70, 62, 255) if recording else (225, 225, 230, 255)
+    c = (full - 1) / 2
+    draw.ellipse((c - r, c - r, c + r, c + r), fill=dot)
+    return img.resize((size, size), Image.LANCZOS)
+
+
+class TrayIcon(pystray.Icon):
+    """pystray с нашим меню вместо системного и значком без лишнего пересчёта размера."""
+
+    _menu_handle = None
+
+    def _on_notify(self, wparam, lparam):
+        win32 = tray_backend.win32
+        if lparam == win32.WM_LBUTTONUP:
+            take_screenshot()
+        elif lparam == win32.WM_RBUTTONUP:
+            # Право выйти вперёд Windows даёт процессу за этот клик. Без него меню не закроется по клику мимо.
+            win32.SetForegroundWindow(self._hwnd)
+            open_menu()
+
+    def _assert_icon_handle(self):
+        if self._icon_handle:
+            return
+        win32 = tray_backend.win32
+        with tray_backend.serialized_image(self.icon, "ICO") as icon_path:
+            self._icon_handle = win32.LoadImage(
+                None, icon_path, win32.IMAGE_ICON, self.icon.width, self.icon.height, win32.LR_LOADFROMFILE
+            )
 
 
 MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x0001, 0x0002, 0x0004, 0x0008, 0x4000
@@ -541,7 +588,7 @@ class HotkeyManager:
             if combo is None:
                 log(f"hotkey '{text}' not recognized")
                 if reason in ("start", "restart", "reload"):
-                    notify(f"Не понял хоткей {text}")
+                    notify(f"Не понял хоткей {text}", important=True)
                 continue
             mods, vk = combo
             if user32.RegisterHotKey(None, hotkey_id, mods | MOD_NOREPEAT, vk):
@@ -566,9 +613,9 @@ class HotkeyManager:
                 log(f"RegisterHotKey '{text}' failed with {code}")
                 if reason in ("start", "restart", "reload"):
                     if code == ERROR_HOTKEY_ALREADY_REGISTERED:
-                        notify(f"Хоткей {fmt_hotkey(text)} занят другой программой")
+                        notify(f"Хоткей {fmt_hotkey(text)} занят другой программой", important=True)
                     else:
-                        notify(f"Не удалось назначить {fmt_hotkey(text)}")
+                        notify(f"Не удалось назначить {fmt_hotkey(text)}", important=True)
         self._signature = signature
 
 
@@ -585,9 +632,10 @@ def apply_hotkeys():
 def refresh_menu():
     if icon is None:
         return
-    icon.icon = make_icon_image(state["proc"] is not None)
-    icon.menu = build_menu()
-    icon.update_menu()
+    recording = state["proc"] is not None
+    icon.icon = make_icon_image(recording)
+    icon.title = f"{APP_NAME} · идёт запись" if recording else APP_NAME
+    menu.refresh()
 
 
 def virtual_screen():
@@ -994,7 +1042,7 @@ def select_region(hint, need_image=True):
             image = grab_bbox((x, y, x + w, y + h), timeout=2.5)
         if image is None:
             log("screenshot grab failed")
-            notify("Не удалось снять экран, попробуй ещё раз")
+            notify("Не удалось снять экран, попробуй ещё раз", important=True)
             return None
         log(f"selection {region[2]}x{region[3]}")
         return {"region": region, "image": image}
@@ -1026,7 +1074,7 @@ def take_screenshot(icon_=None, item=None):
             )
         except Exception as e:
             log(f"screenshot failed: {e}")
-            notify(f"Ошибка скриншота: {e}")
+            notify(f"Ошибка скриншота: {e}", important=True)
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -1327,13 +1375,14 @@ def _start_recording(region):
             except Exception:
                 pass
             log(f"record failed: {tail}")
-            notify("Не удалось начать запись, смотри app.log")
+            notify("Не удалось начать запись, смотри app.log", important=True)
             return
 
     audio = AudioRecorder(audio_tmp)
     audio.start()
     rec_indicator.start()
 
+    state["record_started"] = time.time()
     state["proc"] = proc
     state["backend"] = backend
     state["audio"] = audio
@@ -1412,7 +1461,7 @@ def toggle_recording(icon_=None, item=None):
                 _stop_recording()
         except Exception as e:
             log(f"toggle failed: {e}")
-            notify(f"Ошибка записи: {e}")
+            notify(f"Ошибка записи: {e}", important=True)
         finally:
             toggle_lock.release()
 
@@ -1554,22 +1603,29 @@ def _github_request(url):
 
 
 def check_updates(manual=False):
+    def answer(note, message):
+        """Ответ на ручную проверку: строкой в меню, а если его уже закрыли — уведомлением."""
+        if not manual:
+            return
+        state["update_note"] = note
+        if menu.is_open():
+            menu.refresh()
+        else:
+            notify(message, important=True)
+
     def worker():
         try:
             with _github_request(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest") as response:
                 release = json.load(response)
         except Exception as e:
             log(f"update check failed: {e}")
-            if manual:
-                notify("Не удалось проверить обновления")
+            answer("Нет связи", "Не удалось проверить обновления")
             return
 
         tag = str(release.get("tag_name", ""))
         if version_tuple(tag) <= version_tuple(APP_VERSION):
             state["update"] = None
-            refresh_menu()
-            if manual:
-                notify(f"Установлена последняя версия ({APP_VERSION})")
+            answer("Последняя версия", f"Установлена последняя версия ({APP_VERSION})")
             return
 
         asset = next(
@@ -1577,8 +1633,7 @@ def check_updates(manual=False):
         )
         if asset is None:
             log(f"release {tag} has no installer")
-            if manual:
-                notify(f"Версия {tag} вышла, но установщик не выложен")
+            answer("Ещё не выложено", f"Версия {tag} вышла, но установщик не выложен")
             return
 
         state["update"] = {
@@ -1587,12 +1642,15 @@ def check_updates(manual=False):
             "name": re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(str(asset["name"]))),
         }
         log(f"update available: {tag}")
-        refresh_menu()
+        message = f"Вышла версия {state['update']['version']} — обновить можно из меню"
         if manual:
-            install_update()
+            answer("", message)
         else:
-            notify(f"Вышла версия {state['update']['version']} — обновить можно из меню")
+            menu.refresh()
+            notify(message)
 
+    if manual:
+        state["update_note"] = "Проверяю…"
     threading.Thread(target=worker, daemon=True).start()
 
 
@@ -1603,14 +1661,14 @@ def install_update(icon_=None, item=None):
         return
 
     def worker():
-        notify(f"Качаю версию {info['version']}...")
+        notify(f"Качаю версию {info['version']}...", important=True)
         target = os.path.join(tempfile.gettempdir(), info["name"])
         try:
             with _github_request(info["url"]) as response, open(target, "wb") as out:
                 shutil.copyfileobj(response, out)
         except Exception as e:
             log(f"update download failed: {e}")
-            notify("Не удалось скачать обновление")
+            notify("Не удалось скачать обновление", important=True)
             return
 
         runner = os.path.join(tempfile.gettempdir(), f"{APP_NAME}-update.bat")
@@ -1635,7 +1693,7 @@ def install_update(icon_=None, item=None):
             )
         except Exception as e:
             log(f"update launch failed: {e}")
-            notify("Не удалось запустить установщик")
+            notify("Не удалось запустить установщик", important=True)
             return
 
         log(f"installing update {info['version']}")
@@ -1709,7 +1767,20 @@ def toggle_autostart(icon_=None, item=None):
         log(f"autostart set to {enable}")
     except Exception as e:
         log(f"autostart toggle failed: {e}")
-    refresh_menu()
+        notify("Не удалось изменить автозапуск", important=True)
+    read_autostart()
+
+
+def read_autostart():
+    # schtasks отвечает до полусекунды, поэтому меню показывает запомненное, а не ждёт его.
+    state["autostart"] = is_autostart_enabled()
+    menu.refresh()
+
+
+def toggle_notifications():
+    cfg["notifications"] = not cfg["notifications"]
+    save_config()
+    log(f"notifications set to {cfg['notifications']}")
 
 
 def migrate_autostart():
@@ -1758,60 +1829,76 @@ def quit_app(icon_=None, item=None):
         icon.stop()
 
 
-def build_menu():
-    recording = state["proc"] is not None
+def record_clock():
+    seconds = max(0, int(time.time() - state["record_started"]))
+    hours, rest = divmod(seconds, 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes}:{seconds:02}"
+
+
+def short_path(path):
+    """Последние две папки: по ним место узнаётся, а полный путь растянул бы меню."""
+    parts = [part for part in os.path.normpath(path).split(os.sep) if part]
+    text = os.sep.join(parts[-2:]) if len(parts) > 1 else path
+    return text if len(text) <= 26 else "…" + text[-25:]
+
+
+def build_menu(page):
     update = state.get("update")
-    record_text = (
-        f"Остановить запись   [{fmt_hotkey(cfg['record_hotkey'])}]"
-        if recording
-        else f"Записать область   [{fmt_hotkey(cfg['record_hotkey'])}]"
-    )
-    update_text = f"Обновить до {update['version']}" if update else f"Проверить обновления   ({APP_VERSION})"
-    return pystray.Menu(
-        pystray.MenuItem(
-            f"Скриншот области   [{fmt_hotkey(cfg['screenshot_hotkey'])}]", take_screenshot, default=True
-        ),
-        pystray.MenuItem(record_text, toggle_recording),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Открыть папку с записями", open_dir(cfg["video_dir"])),
-        pystray.MenuItem("Открыть папку со скриншотами", open_dir(cfg["screenshot_dir"])),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem(
-            "Настройки",
-            pystray.Menu(
-                pystray.MenuItem(
-                    f"Папка скриншотов:  {short_path(cfg['screenshot_dir'])}",
-                    lambda i=None, it=None: choose_dir("screenshot_dir", "Куда сохранять скриншоты"),
-                ),
-                pystray.MenuItem(
-                    f"Папка видео:  {short_path(cfg['video_dir'])}",
-                    lambda i=None, it=None: choose_dir("video_dir", "Куда сохранять видео"),
-                ),
-                pystray.Menu.SEPARATOR,
-                pystray.MenuItem(
-                    f"Хоткей скриншота:  {fmt_hotkey(cfg['screenshot_hotkey'])}",
-                    lambda i=None, it=None: rebind_hotkey("screenshot_hotkey", "Хоткей скриншота"),
-                ),
-                pystray.MenuItem(
-                    f"Хоткей записи:  {fmt_hotkey(cfg['record_hotkey'])}",
-                    lambda i=None, it=None: rebind_hotkey("record_hotkey", "Хоткей записи"),
-                ),
-                pystray.Menu.SEPARATOR,
-                pystray.MenuItem(
-                    "Запускать при входе в Windows",
-                    toggle_autostart,
-                    checked=lambda item: is_autostart_enabled(),
-                ),
-            ),
-        ),
-        pystray.MenuItem(update_text, install_update),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Выход", quit_app),
-    )
+    if page == "settings":
+        return [
+            Row("Настройки", icon="back", page="main"),
+            SEPARATOR,
+            Row("Клавиши снимка", lambda: rebind_hotkey("screenshot_hotkey", "Клавиши снимка"),
+                icon="keyboard", value=fmt_hotkey(cfg["screenshot_hotkey"])),
+            Row("Клавиши записи", lambda: rebind_hotkey("record_hotkey", "Клавиши записи"),
+                icon="keyboard", value=fmt_hotkey(cfg["record_hotkey"])),
+            SEPARATOR,
+            Row("Снимки", lambda: choose_dir("screenshot_dir", "Куда сохранять снимки"),
+                icon="pictures", value=short_path(cfg["screenshot_dir"])),
+            Row("Записи", lambda: choose_dir("video_dir", "Куда сохранять записи"),
+                icon="video", value=short_path(cfg["video_dir"])),
+            SEPARATOR,
+            Row("Запускать с Windows", toggle_autostart, icon="startup",
+                checked=bool(state["autostart"]), stay=True),
+            Row(f"Обновить до {update['version']}", install_update, icon="update", accent=True)
+            if update else
+            Row(state["update_note"] or "Проверить обновления", lambda: check_updates(manual=True),
+                icon="check", value=APP_VERSION, stay=True),
+        ]
+
+    recording = state["proc"] is not None
+    rows = [
+        Row("Снимок области", take_screenshot, icon="crop", value=fmt_hotkey(cfg["screenshot_hotkey"])),
+        Row(f"Остановить · {record_clock()}" if recording else "Запись области", toggle_recording,
+            icon="stop" if recording else "record", value=fmt_hotkey(cfg["record_hotkey"]), accent=recording),
+        SEPARATOR,
+        Row("Папка снимков", open_dir(cfg["screenshot_dir"]), icon="pictures"),
+        Row("Папка записей", open_dir(cfg["video_dir"]), icon="video"),
+        SEPARATOR,
+        Row("Уведомления", toggle_notifications, icon="bell", checked=cfg["notifications"], stay=True),
+        Row("Настройки", icon="settings", page="settings"),
+        SEPARATOR,
+    ]
+    if update:
+        rows.append(Row(f"Обновить до {update['version']}", install_update, icon="update", accent=True))
+    rows.append(Row("Выход", quit_app, icon="exit"))
+    return rows
 
 
-def short_path(path, limit=52):
-    return path if len(path) <= limit else "..." + path[-(limit - 3):]
+menu = tray_menu.TrayMenu(lambda: ui.root, build_menu, ("main", "settings"), log)
+
+
+def open_menu():
+    if select_lock.locked():  # поверх выделения меню не нужно
+        return
+    state["update_note"] = ""
+    menu.open()
+    threading.Thread(target=read_autostart, daemon=True).start()
+
+
+def asset_path(name):
+    return os.path.join(getattr(sys, "_MEIPASS", app_dir()), name)
 
 
 def main():
@@ -1841,14 +1928,17 @@ def main():
     ensure_printscreen_free()
     icon = None
     try:
+        if not tray_menu.load_font(asset_path("Geist.ttf")):
+            log("Geist.ttf not loaded, menu falls back to Segoe UI")
         ui.start()
-        icon = pystray.Icon(APP_NAME, make_icon_image(False), APP_NAME, build_menu())
+        icon = TrayIcon(APP_NAME, make_icon_image(False), APP_NAME)
         hotkeys.start([
             (cfg["screenshot_hotkey"], take_screenshot),
             (cfg["record_hotkey"], toggle_recording),
         ])
         log(f"app started (v{APP_VERSION})")
         warm_up_ffmpeg()
+        threading.Thread(target=read_autostart, daemon=True).start()
         updater = threading.Timer(20.0, lambda: check_updates(manual=False))
         updater.daemon = True
         updater.start()

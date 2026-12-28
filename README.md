@@ -4,7 +4,8 @@
 
 - **PrtScn** — скриншот выделенной области: сохраняется в файл и копируется в буфер обмена.
 - **Ctrl+PrtScn** — старт/стоп записи выделенной области (50 fps, x264, системный звук).
-- Папки сохранения и хоткеи меняются из меню в трее.
+- Меню — правый клик по значку в трее, левый клик делает снимок. Папки, хоткеи и автозапуск — в «Настройках».
+- Уведомления выключаются тумблером в меню. Ошибки показываются всегда.
 - Проверка обновлений и установка новой версии — пункт меню «Проверить обновления».
 
 Настройки и логи: `%APPDATA%\ScreenCapture\`.
@@ -15,7 +16,7 @@
 
 ```powershell
 pip install pyinstaller pystray pillow numpy soundcard
-python -m PyInstaller --onedir --noconsole --icon icon.ico --name ScreenCapture capture.py
+python -m PyInstaller --onedir --noconsole --icon icon.ico --add-data "Geist.ttf;." --name ScreenCapture capture.py
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer.iss
 ```
 
