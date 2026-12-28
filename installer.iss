@@ -1,5 +1,5 @@
 #define MyAppName "ScreenCapture"
-#define MyAppVersion "1.4.1"
+#define MyAppVersion "1.4.2"
 #define MyAppExeName "ScreenCapture.exe"
 
 [Setup]

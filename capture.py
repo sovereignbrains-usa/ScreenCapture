@@ -27,7 +27,7 @@ import tray_menu
 from tray_menu import SEPARATOR, Row
 
 APP_NAME = "ScreenCapture"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 GITHUB_REPO = "sovereignbrains-usa/ScreenCapture"
 FRAMERATE = "50"
 ENCODE_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
@@ -115,11 +115,16 @@ GWL_EXSTYLE = -20
 GWLP_HWNDPARENT = -8
 WS_EX_APPWINDOW = 0x00040000
 WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+VK_ESCAPE = 0x1B
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
+SW_HIDE = 0
+SW_SHOWMINNOACTIVE = 7
 
 
 def app_dir():
@@ -881,17 +886,58 @@ def _raise_selection():
         if not win.winfo_exists():
             _open_selection["win"] = None
             return False
-        win.lift()
-        win.focus_force()
-        hwnd = int(win.winfo_id())
-        user32.SetForegroundWindow(hwnd)
         user32.SetWindowPos(
-            hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+            int(win.wm_frame(), 16), HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         )
         return True
     except Exception as e:
         log(f"raise selection failed: {e}")
         return False
+
+
+class _EscapeKey:
+    """Esc, пока открыто выделение. Фокус остаётся у программы под ним, и клавиша ушла бы ей."""
+
+    def __init__(self, action):
+        self._action = action
+        self._thread_id = 0
+        self._ready = threading.Event()
+        threading.Thread(target=self._loop, name="escape", daemon=True).start()
+
+    def _loop(self):
+        msg = wintypes.MSG()
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+        self._thread_id = kernel32.GetCurrentThreadId()
+        registered = user32.RegisterHotKey(None, 1, MOD_NOREPEAT, VK_ESCAPE)
+        if not registered:
+            log(f"escape hotkey failed with {ctypes.get_last_error()}, right click still cancels")
+        self._ready.set()
+        try:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == WM_HOTKEY:
+                    self._action()
+                elif msg.message == WM_APP_STOP:
+                    break
+        except Exception as e:
+            log(f"escape hotkey loop failed: {e}")
+        finally:
+            if registered:
+                user32.UnregisterHotKey(None, 1)
+
+    def stop(self):
+        self._ready.wait(1)
+        user32.PostThreadMessageW(self._thread_id, WM_APP_STOP, 0, 0)
+
+
+def _show_without_focus(top, x, y, w, h):
+    """Полноэкранная игра сворачивается, как только теряет фокус, поэтому выделение его не берёт."""
+    hwnd = int(top.wm_frame(), 16)
+    style = int(user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
+    user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+    user32.SetWindowPos(
+        hwnd, HWND_TOPMOST, int(x), int(y), int(w), int(h), SWP_NOACTIVATE | SWP_SHOWWINDOW
+    )
 
 
 def _select_on_ui(hint, need_image):
@@ -979,14 +1025,12 @@ def _select_on_ui(hint, need_image):
     top.bind("<Button-3>", cancel)
     canvas.bind("<Button-3>", cancel)
     top.update_idletasks()
-    hwnd = int(top.winfo_id())
-    user32.SetForegroundWindow(hwnd)
-    user32.SetWindowPos(hwnd, HWND_TOPMOST, int(vx), int(vy), int(vw), int(vh), SWP_SHOWWINDOW)
-    top.lift()
-    top.focus_force()
+    _show_without_focus(top, vx, vy, vw, vh)
+    escape = _EscapeKey(lambda: ui.root.after(0, cancel))
     try:
         top.wait_window()
     finally:
+        escape.stop()
         if _open_selection.get("win") is top:
             _open_selection["win"] = None
         try:
@@ -1246,7 +1290,7 @@ class RecIndicator:
         user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style)
         user32.SetWindowPos(
             hwnd, None, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         )
         return hwnd
 
@@ -1255,6 +1299,8 @@ class RecIndicator:
         if ui.root is None:
             return
         win = tk.Toplevel(ui.root)
+        # Сразу свёрнутое: развёрнутое забрало бы фокус, и полноэкранная игра свернулась бы.
+        win.iconify()
         self._win = win
         win.title("Идёт запись экрана")
         try:
@@ -1268,7 +1314,9 @@ class RecIndicator:
         win.update_idletasks()
         hwnd = self._taskbar_hwnd(win)
         self._hwnd = hwnd
-        win.iconify()
+        # Кнопку на панели задач окно получает при показе, уже с новым стилем.
+        user32.ShowWindow(hwnd, SW_HIDE)
+        user32.ShowWindow(hwnd, SW_SHOWMINNOACTIVE)
         info = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, FLASHW_TRAY | FLASHW_TIMER, 0, 500)
         user32.FlashWindowEx(ctypes.byref(info))
 
