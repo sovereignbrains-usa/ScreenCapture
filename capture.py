@@ -27,7 +27,7 @@ import tray_menu
 from tray_menu import SEPARATOR, Row
 
 APP_NAME = "ScreenCapture"
-APP_VERSION = "1.4.3"
+APP_VERSION = "1.4.4"
 GITHUB_REPO = "sovereignbrains-usa/ScreenCapture"
 FRAMERATE = "50"
 ENCODE_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
@@ -52,6 +52,15 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 FLASHW_STOP = 0
 FLASHW_TRAY = 2
 FLASHW_TIMER = 4
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
 
 
 class FLASHWINFO(ctypes.Structure):
@@ -101,6 +110,18 @@ user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
 user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+WindowProc = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+)
+user32.CallWindowProcW.argtypes = [
+    ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+]
+user32.CallWindowProcW.restype = ctypes.c_ssize_t
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.MonitorFromWindow.restype = wintypes.HMONITOR
+user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
 user32.GetParent.argtypes = [wintypes.HWND]
 user32.GetParent.restype = wintypes.HWND
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
@@ -112,6 +133,9 @@ HOTKEY_TIMER_MS = 3000
 HOTKEY_FORCE_EVERY = 60.0
 WM_TIMER = 0x0113
 GWL_EXSTYLE = -20
+GWLP_WNDPROC = -4
+WM_MOUSEACTIVATE = 0x0021
+MA_NOACTIVATE = 3
 GWLP_HWNDPARENT = -8
 WS_EX_APPWINDOW = 0x00040000
 WS_EX_TOOLWINDOW = 0x00000080
@@ -165,6 +189,8 @@ def notify(message, important=False):
     """important — отказ или ответ на прямую просьбу: виден и при выключенных уведомлениях,
     иначе нажатие выглядит так, будто ничего не произошло."""
     if not important and not cfg.get("notifications", True):
+        return
+    if not important and fullscreen_game():
         return
     try:
         if icon is not None:
@@ -652,6 +678,30 @@ def virtual_screen():
     )
 
 
+QUNS_RUNNING_D3D_FULL_SCREEN = 3
+_minimized_by_us = set()
+
+
+def fullscreen_game():
+    """Экран игры (x, y, w, h), если она держит его монопольно, иначе None.
+
+    Любое окно поверх, даже без фокуса, выбивает её из этого режима, и она сворачивается.
+    """
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return None
+    mode = ctypes.c_int()
+    ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(mode))
+    if mode.value != QUNS_RUNNING_D3D_FULL_SCREEN and hwnd not in _minimized_by_us:
+        return None
+    info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+    if not user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 2), ctypes.byref(info)):
+        return None
+    rect = info.rcMonitor
+    w, h = rect.right - rect.left, rect.bottom - rect.top
+    return (rect.left, rect.top, w - w % 2, h - h % 2)
+
+
 def copy_image_to_clipboard(image):
     try:
         buffer = io.BytesIO()
@@ -930,6 +980,27 @@ class _EscapeKey:
         user32.PostThreadMessageW(self._thread_id, WM_APP_STOP, 0, 0)
 
 
+def _refuse_click_focus(hwnd):
+    """Tk на клик отвечает «активируй меня» даже при WS_EX_NOACTIVATE. Результат держать, пока окно живо."""
+    original = user32.GetWindowLongPtrW(hwnd, GWLP_WNDPROC)
+
+    def proc(handle, message, wparam, lparam):
+        if message == WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE
+        return user32.CallWindowProcW(original, handle, message, wparam, lparam)
+
+    callback = WindowProc(proc)
+    user32.SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ctypes.cast(callback, ctypes.c_void_p).value)
+    return callback
+
+
+def _remember_minimized(hwnd):
+    """Игра всё же свернулась от выделения: в следующий раз снимаем её экран сразу."""
+    if hwnd and user32.IsIconic(hwnd) and hwnd not in _minimized_by_us:
+        _minimized_by_us.add(hwnd)
+        log(f"window {hwnd} minimized by selection, next shots take its whole screen")
+
+
 def _show_without_focus(top, x, y, w, h):
     """Полноэкранная игра сворачивается, как только теряет фокус, поэтому выделение его не берёт."""
     hwnd = int(top.wm_frame(), 16)
@@ -938,6 +1009,7 @@ def _show_without_focus(top, x, y, w, h):
     user32.SetWindowPos(
         hwnd, HWND_TOPMOST, int(x), int(y), int(w), int(h), SWP_NOACTIVATE | SWP_SHOWWINDOW
     )
+    return _refuse_click_focus(hwnd)
 
 
 def _select_on_ui(hint, need_image):
@@ -946,6 +1018,7 @@ def _select_on_ui(hint, need_image):
         log(f"virtual screen is {vw}x{vh}")
         return None
 
+    focused = user32.GetForegroundWindow()
     frozen = None
     if need_image:
         early = _EarlyGrab()
@@ -1025,7 +1098,7 @@ def _select_on_ui(hint, need_image):
     top.bind("<Button-3>", cancel)
     canvas.bind("<Button-3>", cancel)
     top.update_idletasks()
-    _show_without_focus(top, vx, vy, vw, vh)
+    click_guard = _show_without_focus(top, vx, vy, vw, vh)
     escape = _EscapeKey(lambda: ui.root.after(0, cancel))
     try:
         top.wait_window()
@@ -1039,6 +1112,8 @@ def _select_on_ui(hint, need_image):
         except Exception:
             pass
 
+    del click_guard
+    _remember_minimized(focused)
     if "region" not in result:
         return None
     picked = {"region": result["region"], "crop": result["crop"]}
@@ -1065,7 +1140,12 @@ def select_region(hint, need_image=True):
             notify("Выделение уже открыто")
         return None
     try:
-        picked = ui.call(lambda: _select_on_ui(hint, need_image))
+        region = fullscreen_game()
+        if region:
+            log(f"fullscreen game: whole screen {region[2]}x{region[3]} without selection")
+            picked = {"region": region}
+        else:
+            picked = ui.call(lambda: _select_on_ui(hint, need_image))
         if not picked:
             log("selection cancelled")
             return None
@@ -1274,6 +1354,9 @@ class RecIndicator:
 
     def start(self):
         self._stop_evt.clear()
+        if fullscreen_game():
+            log("fullscreen game: record indicator skipped")
+            return
         try:
             ui.call(self._open, timeout=3)
         except Exception as e:
