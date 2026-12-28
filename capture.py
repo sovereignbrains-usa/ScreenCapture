@@ -27,8 +27,8 @@ import tray_menu
 from tray_menu import SEPARATOR, Row
 
 APP_NAME = "ScreenCapture"
-APP_VERSION = "1.4.0"
-GITHUB_REPO = "sovereignbrains/ScreenCapture"
+APP_VERSION = "1.4.1"
+GITHUB_REPO = "sovereignbrains-usa/ScreenCapture"
 FRAMERATE = "50"
 ENCODE_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
 
